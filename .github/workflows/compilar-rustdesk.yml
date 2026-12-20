@@ -659,24 +659,66 @@ jobs:
         channel: stable
         flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_WINDOWS_ARM_VERSION || env.FLUTTER_VERSION }}
         architecture: x64
+    - name: Register Flutter SDK explicitly (Windows x64)
+      if: ${{ matrix.job.arch == 'x86_64' }}
+      shell: pwsh
+      env:
+        FLUTTER_ACTION_CACHE: ${{ steps.flutter.outputs.CACHE-PATH }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $cmd = Get-Command flutter.bat -ErrorAction SilentlyContinue | Select-Object -First 1
+        $candidates = @(
+          $env:FLUTTER_ROOT
+          $env:FLUTTER_ACTION_CACHE
+          (Join-Path $env:RUNNER_TOOL_CACHE "flutter/stable-$env:FLUTTER_VERSION-x64")
+          "C:/hostedtoolcache/windows/flutter/stable-$env:FLUTTER_VERSION-x64"
+        )
+        if ($cmd) { $candidates += Split-Path (Split-Path $cmd.Source -Parent) -Parent }
+        $sdk = $candidates | Where-Object { $_ -and (Test-Path (Join-Path $_ 'bin/flutter.bat') -PathType Leaf) } | Select-Object -First 1
+        if (-not $sdk) {
+          $sdk = Join-Path $env:RUNNER_TEMP "rustdesk-flutter-$env:FLUTTER_VERSION"
+          if (Test-Path $sdk) { throw "Unexpected existing SDK directory: $sdk" }
+          git clone --depth 1 --branch $env:FLUTTER_VERSION https://github.com/flutter/flutter.git $sdk
+          if ($LASTEXITCODE -ne 0) { throw 'Flutter SDK checkout failed' }
+        }
+        $sdk = (Resolve-Path $sdk).Path
+        $bin = Join-Path $sdk 'bin'
+        $flutter = Join-Path $bin 'flutter.bat'
+        $env:FLUTTER_ROOT = $sdk
+        $env:Path = "$bin;$env:Path"
+        $version = & $flutter --version
+        if ($LASTEXITCODE -ne 0) { throw 'Flutter executable failed' }
+        $version | Write-Host
+        if (($version -join "`n") -notmatch ('(?m)^Flutter\s+' + [regex]::Escape($env:FLUTTER_VERSION) + '(?:\s|$)')) { throw 'Unexpected Flutter SDK version' }
+        Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin -Encoding utf8
+        Add-Content -LiteralPath $env:GITHUB_ENV -Value "FLUTTER_ROOT=$sdk" -Encoding utf8
+        Write-Host "Registered Flutter SDK: $sdk"
     - name: Replace engine with rustdesk custom flutter engine
       if: ${{ matrix.job.arch == 'x86_64' }}
+      shell: pwsh
       run: |
-        flutter doctor -v
-        flutter precache --windows
+        $ErrorActionPreference = 'Stop'
+        $flutter = Join-Path $env:FLUTTER_ROOT 'bin/flutter.bat'
+        if (-not (Test-Path $flutter -PathType Leaf)) { throw 'Flutter SDK is not available' }
+        & $flutter doctor -v
+        if ($LASTEXITCODE -ne 0) { throw 'Flutter doctor failed' }
+        & $flutter precache --windows
+        if ($LASTEXITCODE -ne 0) { throw 'Flutter precache failed' }
         Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
-        # The `main` release is re-uploaded in place: a new engine needs its hash here.
+        # Preserve existing custom engine integrity check.
         if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
         Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
-        mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+        $engine = Join-Path $env:FLUTTER_ROOT 'bin/cache/artifacts/engine/windows-x64-release'
+        if (-not (Test-Path $engine -PathType Container)) { throw 'Flutter Windows engine directory not found' }
+        Move-Item -Force windows-x64-release/* $engine
     - name: Patch flutter
       if: ${{ matrix.job.arch == 'x86_64' }}
       shell: bash
       run: |
-        cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
-        cd $(dirname $(dirname $(which flutter)))
-        if [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]]; then
-          git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+        sdk="$(cygpath -u "$FLUTTER_ROOT")"
+        patch="$(realpath .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff)"
+        if [[ "$FLUTTER_VERSION" == "3.24.5" ]]; then
+          git -C "$sdk" apply "$patch"
         fi
     - name: Get Flutter packages (lockfile enforced)
       working-directory: flutter
