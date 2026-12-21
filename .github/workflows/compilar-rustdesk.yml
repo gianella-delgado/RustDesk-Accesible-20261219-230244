@@ -667,6 +667,18 @@ jobs:
         git apply --check teclado-accesible.patch
         git apply teclado-accesible.patch
         git diff --check
+    - name: Actualizar prueba de retorno de teclado
+      shell: bash
+      run: |
+        python - <<'PYCODE'
+        import base64, hashlib, pathlib, zlib
+        patch = zlib.decompress(base64.b64decode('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'))
+        assert hashlib.sha256(patch).hexdigest() == '7c2315db2789ed1628ef298fa38c6d0b581822298c3e64af37c78823b47e426d'
+        pathlib.Path('teclado-prueba.patch').write_bytes(patch)
+        PYCODE
+        git apply --check teclado-prueba.patch
+        git apply teclado-prueba.patch
+        git diff --check
     - name: Restore bridge files
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
       with:
@@ -753,6 +765,9 @@ jobs:
         toolchain: ${{ env.SCITER_RUST_VERSION }}
         targets: ${{ matrix.job.target }}
         components: rustfmt
+    - name: Prueba de retorno de teclado
+      shell: bash
+      run: python -m unittest discover -s tests -p test_keyboard_grab.py -v
     - name: Setup vcpkg with Github Actions binary cache
       uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
       with:
@@ -782,9 +797,6 @@ jobs:
     - name: Pruebas de accesibilidad de Flutter
       working-directory: flutter
       run: flutter test test/offstage_focus_policy_test.dart test/keyboard_grab_status_test.dart
-    - name: Prueba de retorno de teclado
-      shell: bash
-      run: python -m unittest discover -s tests -p test_keyboard_grab.py -v
     - name: Build rustdesk
       run: |
         # Windows: build RustDesk
