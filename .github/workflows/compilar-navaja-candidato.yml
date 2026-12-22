@@ -52,7 +52,7 @@ jobs:
         test "$(git -C _navaja_candidate rev-parse HEAD)" = "$GITHUB_SHA"
         patch_file="$RUNNER_TEMP/motor-navaja.patch"
         git -C _navaja_candidate show 'HEAD:pruebas/navaja/motor-rustdesk-bfd51e92.patch' > "$patch_file"
-        printf '%s  %s\n' '066b3321aa4afe7fcdedc9dbd9b67574a8cf1f65c01a127a0c606cd72b7eedbf' "$patch_file" | sha256sum -c -
+        printf '%s  %s\n' 'd46eaa8299d091c5edf75e32ad661e08275f38107aa71325724c8d1d8e6de1b1' "$patch_file" | sha256sum -c -
         git apply --check "$RUNNER_TEMP/motor-navaja.patch"
         git apply "$RUNNER_TEMP/motor-navaja.patch"
         git diff --check
@@ -66,6 +66,18 @@ jobs:
         toolchain: ${{ env.SCITER_RUST_VERSION }}
         targets: ${{ matrix.job.target }}
         components: rustfmt
+    - name: Prueba de retorno de teclado
+      shell: bash
+      run: |-
+        python -m unittest discover -s tests -p test_keyboard_grab.py -v
+    - name: Pruebas de cierre ordenado y liberación
+      shell: bash
+      run: |-
+        python -m unittest discover -s tests -p test_navaja_release_order.py -v
+    - name: NSW pruebas de caducidad y respaldo de teclado
+      shell: bash
+      run: |-
+        python -m unittest discover -s tests -p test_nsw_input_lease.py -v
     - name: Prepare and verify both Windows x64 Flutter SDKs without external unpackers
       shell: pwsh
       run: |
@@ -197,22 +209,10 @@ jobs:
       working-directory: flutter
       run: |-
         flutter pub get --enforce-lockfile
-    - name: Prueba de retorno de teclado
-      shell: bash
-      run: |-
-        python -m unittest discover -s tests -p test_keyboard_grab.py -v
-    - name: Pruebas de cierre ordenado y liberación
-      shell: bash
-      run: |-
-        python -m unittest discover -s tests -p test_navaja_release_order.py -v
     - name: Pruebas de accesibilidad de Flutter
       working-directory: flutter
       run: |-
         flutter test test/offstage_focus_policy_test.dart test/keyboard_grab_status_test.dart test/navaja_session_bar_test.dart test/managed_keyboard_lease_test.dart
-    - name: NSW pruebas de caducidad y respaldo de teclado
-      shell: bash
-      run: |-
-        python -m unittest discover -s tests -p test_nsw_input_lease.py -v
     - name: Build rustdesk
       run: |
         # Windows: build RustDesk
