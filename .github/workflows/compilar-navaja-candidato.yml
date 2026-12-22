@@ -1,6 +1,6 @@
 # Motor RustDesk (AGPL-3.0) con parche revisado.
-# Solo compila y prueba en runners estándar; no publica artefactos ni releases.
-name: Prueba de compilación del motor Navaja Windows x64 (sin publicar binarios)
+# Compila y prueba en un runner estándar; conserva solo el motor de prueba durante un día.
+name: Motor de prueba Navaja Windows x64
 'on':
   workflow_dispatch: {}
 permissions:
@@ -306,17 +306,24 @@ jobs:
         FEATURES=$(python ./build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }} --print-features)
         cargo test --locked --release --lib --features "$FEATURES" keyboard::tests::
         cargo test --locked --release --lib --features "$FEATURES" server::input_service::cursor_shape_tests::
-    - name: Verify the local engine without uploading binaries
+    - name: Verificar el motor de prueba antes de conservarlo
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
         $exe = Get-Item ./SignOutput/rustdesk-1.5.5-x86_64.exe
-        if ($exe.Length -le 0) { throw 'Empty test binary' }
+        if ($exe.Length -le 0 -or $exe.Length -gt 64MB -or $exe.LinkType) { throw 'Invalid test engine file or size' }
         $stream = [IO.File]::OpenRead($exe.FullName)
         try {
           if ($stream.ReadByte() -ne 77 -or $stream.ReadByte() -ne 90) { throw 'Not a Windows PE executable' }
         } finally { $stream.Dispose() }
         Write-Host "Motor local Windows: $($exe.Length) bytes."
         Write-Host "SHA-256: $((Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"
-        Write-Host 'No downloadable artifact or release was created.'
-    timeout-minutes: 330
+    - name: Conservar solo el motor Windows de prueba
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: motor-navaja-windows-x64-SOLO-PRUEBAS
+        path: SignOutput/rustdesk-1.5.5-x86_64.exe
+        if-no-files-found: error
+        retention-days: 1
+        compression-level: 0
+    timeout-minutes: 120
