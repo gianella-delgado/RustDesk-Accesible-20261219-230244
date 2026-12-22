@@ -536,6 +536,41 @@ index 34e8270..16cc9d3 100644
              ),
              onTap: onDialogCancel,
              hoverColor: Colors.red,
+diff --git a/flutter/lib/common/widgets/managed_keyboard_lease.dart b/flutter/lib/common/widgets/managed_keyboard_lease.dart
+new file mode 100755
+index 0000000..3f2c0d5
+--- /dev/null
++++ b/flutter/lib/common/widgets/managed_keyboard_lease.dart
+@@ -0,0 +1,29 @@
++/// Keyboard ownership for the foreground managed desktop. Pointer movement is
++/// not an input to this state machine. Authorization is checked by the caller
++/// every time, independent of audio and of whether a transport stays open.
++enum ManagedKeyboardAction { idle, activate, renewNative, release, rebind }
++
++class ManagedKeyboardLease {
++  bool? _activeNative;
++
++  ManagedKeyboardAction reconcile({
++    required bool eligible,
++    required bool desktopHasFocus,
++    required bool nativeSource,
++  }) {
++    if (!eligible || !desktopHasFocus) return release();
++    final prior = _activeNative;
++    _activeNative = nativeSource;
++    if (prior == null) return ManagedKeyboardAction.activate;
++    if (prior != nativeSource) return ManagedKeyboardAction.rebind;
++    return nativeSource
++        ? ManagedKeyboardAction.renewNative
++        : ManagedKeyboardAction.idle;
++  }
++
++  ManagedKeyboardAction release() {
++    if (_activeNative == null) return ManagedKeyboardAction.idle;
++    _activeNative = null;
++    return ManagedKeyboardAction.release;
++  }
++}
 diff --git a/flutter/lib/common/widgets/offstage_focus_policy.dart b/flutter/lib/common/widgets/offstage_focus_policy.dart
 new file mode 100644
 index 0000000..eb92c28
@@ -886,6 +921,36 @@ index 2bda4b6..f24ea28 100644
  }
  
  class PullDownMenuEntryImpl extends StatelessWidget
+diff --git a/flutter/lib/common/widgets/remote_input.dart b/flutter/lib/common/widgets/remote_input.dart
+index 3ff67e9..df3b65e 100644
+--- a/flutter/lib/common/widgets/remote_input.dart
++++ b/flutter/lib/common/widgets/remote_input.dart
+@@ -16,12 +16,14 @@ import './gestures.dart';
+ class RawKeyFocusScope extends StatelessWidget {
+   final FocusNode? focusNode;
+   final ValueChanged<bool>? onFocusChange;
++  final bool Function()? managedDesktopKeyboardGate;
+   final InputModel inputModel;
+   final Widget child;
+ 
+   RawKeyFocusScope({
+     this.focusNode,
+     this.onFocusChange,
++    this.managedDesktopKeyboardGate,
+     required this.inputModel,
+     required this.child,
+   });
+@@ -46,7 +48,9 @@ class RawKeyFocusScope extends StatelessWidget {
+             onKeyEvent: useRawKeyEvents
+                 ? null
+                 : (FocusNode node, KeyEvent event) =>
+-                    inputModel.handleKeyEvent(event),
++                    inputModel.handleKeyEvent(event,
++                        managedDesktopKeyboardEligible:
++                            managedDesktopKeyboardGate?.call()),
+             child: child));
+   }
+ }
 diff --git a/flutter/lib/common/widgets/setting_widgets.dart b/flutter/lib/common/widgets/setting_widgets.dart
 index 3941ed0..1de7865 100644
 --- a/flutter/lib/common/widgets/setting_widgets.dart
@@ -2125,7 +2190,7 @@ index 529c6f6..9c973f3 100644
                await bind.sessionRemovePortForward(
                    sessionId: _ffi.sessionId, localPort: pf.localPort);
 diff --git a/flutter/lib/desktop/pages/remote_page.dart b/flutter/lib/desktop/pages/remote_page.dart
-index 15a6ce6..f61bff6 100644
+index 15a6ce6..2c2263d 100644
 --- a/flutter/lib/desktop/pages/remote_page.dart
 +++ b/flutter/lib/desktop/pages/remote_page.dart
 @@ -1,4 +1,5 @@
@@ -2134,7 +2199,15 @@ index 15a6ce6..f61bff6 100644
  
  import 'package:desktop_multi_window/desktop_multi_window.dart';
  import 'package:flutter/material.dart';
-@@ -23,6 +24,7 @@ import '../../utils/image.dart';
+@@ -11,6 +12,7 @@ import 'package:flutter_hbb/models/state_model.dart';
+ import '../../consts.dart';
+ import '../../common/widgets/overlay.dart';
+ import '../../common/widgets/remote_input.dart';
++import '../../common/widgets/managed_keyboard_lease.dart';
+ import '../../common.dart';
+ import '../../common/widgets/dialog.dart';
+ import '../../common/widgets/toolbar.dart';
+@@ -23,6 +25,7 @@ import '../../utils/image.dart';
  import '../widgets/remote_toolbar.dart';
  import '../widgets/kb_layout_type_chooser.dart';
  import '../widgets/tabbar_widget.dart';
@@ -2142,13 +2215,13 @@ index 15a6ce6..f61bff6 100644
  import 'macos_full_screen_focus_recovery.dart';
  
  import 'package:flutter_hbb/native/custom_cursor.dart'
-@@ -90,6 +92,67 @@ class _RemotePageState extends State<RemotePage>
+@@ -90,6 +93,79 @@ class _RemotePageState extends State<RemotePage>
          WidgetsBindingObserver,
          TickerProviderStateMixin {
    Timer? _timer;
 +  // NSW: keep the remote input lease independent of mouse movement.
 +  Timer? _nswInputLeaseTimer;
-+  bool _nswInputLeaseActive = false;
++  final _nswInputLease = ManagedKeyboardLease();
 +  bool _navajaKeyboardPaused = false;
 +  final FocusNode _navajaControlsFocus = FocusNode(debugLabel: 'Navaja session controls');
 +  bool get _nswLeaseManaged => !isWeb && isWindows &&
@@ -2162,55 +2235,67 @@ index 15a6ce6..f61bff6 100644
 +      !_ffi.ffiModel.waitForFirstImage.isTrue &&
 +      _ffi.ffiModel.keyboard && !_ffi.ffiModel.viewOnly;
 +
-+  void _nswFocusDesktop() {
++  bool get _nswDesktopHasFocus => _rawKeyFocusNode.hasPrimaryFocus;
++
++  bool get _nswMayRecoverWithoutDisplacingControl {
++    final focus = FocusManager.instance.primaryFocus;
++    return focus == null || focus is FocusScopeNode || _nswDesktopHasFocus;
++  }
++
++  void _nswFocusDesktop({bool explicit = false}) {
 +    if (!_nswLeaseManaged) return;
 +    WidgetsBinding.instance.addPostFrameCallback((_) {
-+      if (_nswLeaseEligible) {
++      if (!_nswLeaseEligible) return;
++      if (explicit || _nswMayRecoverWithoutDisplacingControl) {
 +        _rawKeyFocusNode.requestFocus();
-+        _nswRenewInputLease();
 +      }
++      _nswRenewInputLease();
 +    });
 +    WidgetsBinding.instance.ensureVisualUpdate();
 +  }
 +
 +  void _nswRenewInputLease() {
 +    if (!_nswLeaseManaged || !mounted) return;
-+    if (!_nswLeaseEligible) {
-+      if (_nswInputLeaseActive) {
-+        _nswInputLeaseActive = false;
++    final eligible = _nswLeaseEligible;
++    final hasFocus = _nswDesktopHasFocus;
++    switch (_nswInputLease.reconcile(
++      eligible: eligible,
++      desktopHasFocus: hasFocus,
++      nativeSource: !isInputSourceFlutter,
++    )) {
++      case ManagedKeyboardAction.activate:
++        _ffi.inputModel.enterOrLeave(true);
++        break;
++      case ManagedKeyboardAction.rebind:
++        // Source changes are real transitions. Balance held keys once; do not
++        // reset modifiers or relative mouse state on periodic native renewal.
 +        _ffi.inputModel.enterOrLeave(false);
-+      }
-+      return;
++        _ffi.inputModel.enterOrLeave(true);
++        break;
++      case ManagedKeyboardAction.renewNative:
++        bind.sessionEnterOrLeave(sessionId: sessionId, enter: true);
++        break;
++      case ManagedKeyboardAction.release:
++        _ffi.inputModel.enterOrLeave(false);
++        break;
++      case ManagedKeyboardAction.idle:
++        break;
 +    }
-+    if (!_rawKeyFocusNode.hasPrimaryFocus) {
-+      if (_nswInputLeaseActive) _nswReleaseInputLease();
-+      // Recover lost focus, but do not displace a deliberate local control.
-+      final local = FocusManager.instance.primaryFocus;
-+      if (local == null || local is FocusScopeNode) {
-+        _rawKeyFocusNode.requestFocus();
-+      }
-+      return;
-+    }
-+    if (!_nswInputLeaseActive) {
-+      _nswInputLeaseActive = true;
-+      _ffi.inputModel.enterOrLeave(true);
-+    } else if (!isInputSourceFlutter) {
-+      // Do NOT call enterOrLeave(true) repeatedly: that releases held keys
-+      // and resets the relative mouse state. Only renew the native capture.
-+      bind.sessionEnterOrLeave(sessionId: sessionId, enter: true);
++    if (eligible && !hasFocus && _nswMayRecoverWithoutDisplacingControl) {
++      _rawKeyFocusNode.requestFocus();
 +    }
 +  }
 +
 +  void _nswReleaseInputLease() {
 +    if (!_nswLeaseManaged) return;
-+    _nswInputLeaseActive = false;
++    _nswInputLease.release();
 +    _ffi.inputModel.enterOrLeave(false);
 +  }
 +
    String keyboardMode = "legacy";
    bool _isWindowBlur = false;
    // Known macOS remote-input trade-offs (kept simple intentionally):
-@@ -151,6 +214,10 @@ class _RemotePageState extends State<RemotePage>
+@@ -151,6 +227,10 @@ class _RemotePageState extends State<RemotePage>
    void initState() {
      super.initState();
      _ffi = FFI(widget.sessionId);
@@ -2221,7 +2306,7 @@ index 15a6ce6..f61bff6 100644
      if (isMacOS) {
        // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
        _macOSLifecycleState = SchedulerBinding.instance.lifecycleState;
-@@ -161,6 +228,10 @@ class _RemotePageState extends State<RemotePage>
+@@ -161,6 +241,10 @@ class _RemotePageState extends State<RemotePage>
      Get.put<FFI>(_ffi, tag: widget.id);
      _ffi.imageModel.addCallbackOnFirstImage((String peerId) {
        _ffi.canvasModel.activateLocalCursor();
@@ -2232,7 +2317,7 @@ index 15a6ce6..f61bff6 100644
        showKBLayoutTypeChooserIfNeeded(
            _ffi.ffiModel.pi.platform, _ffi.dialogManager);
        _ffi.recordingModel
-@@ -294,6 +365,73 @@ class _RemotePageState extends State<RemotePage>
+@@ -294,6 +378,73 @@ class _RemotePageState extends State<RemotePage>
    bool get _windowsCanFocusRemoteInput =>
        _isSelectedTab && _blockableOverlayState.middleBlocked.isFalse;
  
@@ -2256,7 +2341,7 @@ index 15a6ce6..f61bff6 100644
 +  void _useNavajaKeyboard() {
 +    if (!mounted || !_nswLeaseManaged) return;
 +    setState(() => _navajaKeyboardPaused = false);
-+    _nswFocusDesktop();
++    _nswFocusDesktop(explicit: true);
 +  }
 +
 +  Widget _navajaSessionBody(Widget desktop) {
@@ -2306,19 +2391,15 @@ index 15a6ce6..f61bff6 100644
    bool get _isMacOSKeyboardContextActive {
      return stateGlobal.isFocused.value && !_isWindowBlur && _isSelectedTab;
    }
-@@ -483,6 +621,11 @@ class _RemotePageState extends State<RemotePage>
+@@ -483,6 +634,7 @@ class _RemotePageState extends State<RemotePage>
    @override
    void onWindowBlur() {
      super.onWindowBlur();
 +    _nswReleaseInputLease();
-+    if (_nswManagedViewer) {
-+      _isWindowBlur = true;
-+      _ffi.inputModel.enterOrLeave(false);
-+    }
      // On windows, we use `focus` way to handle keyboard better.
      // Now on Linux, there's some rdev issues which will break the input.
      // We disable the `focus` way for Linux temporarily.
-@@ -514,6 +657,7 @@ class _RemotePageState extends State<RemotePage>
+@@ -514,6 +666,7 @@ class _RemotePageState extends State<RemotePage>
    @override
    void onWindowFocus() {
      super.onWindowFocus();
@@ -2326,7 +2407,7 @@ index 15a6ce6..f61bff6 100644
      // See [onWindowBlur].
      if (isWindows || isMacOS) {
        _isWindowBlur = false;
-@@ -536,7 +680,8 @@ class _RemotePageState extends State<RemotePage>
+@@ -536,7 +689,8 @@ class _RemotePageState extends State<RemotePage>
  
      // Refocus without PointerEnter: the cursor already hovers the image when
      // focus returns (Alt+Tab, taskbar), so enterView() never fires again.
@@ -2336,7 +2417,7 @@ index 15a6ce6..f61bff6 100644
          _cursorOverImage.value &&
          _windowsCanFocusRemoteInput &&
          !_rawKeyFocusNode.hasFocus) {
-@@ -553,7 +698,7 @@ class _RemotePageState extends State<RemotePage>
+@@ -553,7 +707,7 @@ class _RemotePageState extends State<RemotePage>
            _cursorOverImage.value = true;
            _macOSLocalFocusLost = false;
          }
@@ -2345,7 +2426,7 @@ index 15a6ce6..f61bff6 100644
          _rawKeyFocusNode.requestFocus();
        }
        _ffi.inputModel.onWindowFocus();
-@@ -569,6 +714,7 @@ class _RemotePageState extends State<RemotePage>
+@@ -569,6 +723,7 @@ class _RemotePageState extends State<RemotePage>
      if (isWindows) {
        _isWindowBlur = false;
      }
@@ -2353,7 +2434,7 @@ index 15a6ce6..f61bff6 100644
      WakelockManager.enable(_uniqueKey);
      // Update pointer lock center when window is restored
      _updatePointerLockCenterIfNeeded();
-@@ -618,7 +764,14 @@ class _RemotePageState extends State<RemotePage>
+@@ -618,7 +773,13 @@ class _RemotePageState extends State<RemotePage>
    @override
    void onWindowMinimize() {
      super.onWindowMinimize();
@@ -2362,13 +2443,12 @@ index 15a6ce6..f61bff6 100644
 +    if (_nswManagedViewer) {
 +      _isWindowBlur = true;
 +      stateGlobal.isFocused.value = false;
-+      _ffi.inputModel.enterOrLeave(false);
 +      _rawKeyFocusNode.unfocus();
 +    }
      if (isMacOS) {
        _macOSFullScreenFocusRecovery.cancel();
        _isWindowBlur = true;
-@@ -652,6 +805,9 @@ class _RemotePageState extends State<RemotePage>
+@@ -652,6 +813,9 @@ class _RemotePageState extends State<RemotePage>
  
    @override
    Future<void> dispose() async {
@@ -2378,7 +2458,7 @@ index 15a6ce6..f61bff6 100644
      final closeSession = closeSessionOnDispose.remove(widget.id) ?? true;
  
      // https://github.com/flutter/flutter/issues/64935
-@@ -691,6 +847,18 @@ class _RemotePageState extends State<RemotePage>
+@@ -691,6 +855,18 @@ class _RemotePageState extends State<RemotePage>
        clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
      }
      await _ffi.close(closeSession: closeSession);
@@ -2397,7 +2477,14 @@ index 15a6ce6..f61bff6 100644
      _timer?.cancel();
      _ffi.dialogManager.dismissAll();
      if (closeSession) {
-@@ -742,7 +910,13 @@ class _RemotePageState extends State<RemotePage>
+@@ -738,11 +914,20 @@ class _RemotePageState extends State<RemotePage>
+               color: kColorCanvas,
+               child: RawKeyFocusScope(
+                   focusNode: _rawKeyFocusNode,
++                  managedDesktopKeyboardGate: _nswLeaseManaged
++                      ? () => _nswLeaseEligible && _nswDesktopHasFocus
++                      : null,
+                   onFocusChange: (bool imageFocused) {
                      debugPrint(
                          "onFocusChange(window active:${!_isWindowBlur}) $imageFocused");
                      // See [onWindowBlur].
@@ -2412,7 +2499,7 @@ index 15a6ce6..f61bff6 100644
                        if (_isWindowBlur) {
                          imageFocused = false;
                          Future.delayed(Duration.zero, () {
-@@ -804,6 +978,8 @@ class _RemotePageState extends State<RemotePage>
+@@ -804,6 +989,8 @@ class _RemotePageState extends State<RemotePage>
        body: Obx(() {
          final imageReady = _ffi.ffiModel.pi.isSet.isTrue &&
              _ffi.ffiModel.waitForFirstImage.isFalse;
@@ -2421,7 +2508,7 @@ index 15a6ce6..f61bff6 100644
          if (imageReady) {
            // If the privacy mode(disable physical displays) is switched,
            // we should not dismiss the dialog immediately.
-@@ -818,13 +994,13 @@ class _RemotePageState extends State<RemotePage>
+@@ -818,13 +1005,13 @@ class _RemotePageState extends State<RemotePage>
            }
            // Block the whole `bodyWidget()` when dialog shows.
            return BlockableOverlay(
@@ -2437,7 +2524,7 @@ index 15a6ce6..f61bff6 100644
          }
        }),
      );
-@@ -865,7 +1041,7 @@ class _RemotePageState extends State<RemotePage>
+@@ -865,7 +1052,7 @@ class _RemotePageState extends State<RemotePage>
        _macOSLocalFocusLost = false;
        stateGlobal.getInputSource(force: true);
        _syncMacOSKeyboardGrab(reassert: true, allowInactiveLifecycle: true);
@@ -2446,7 +2533,7 @@ index 15a6ce6..f61bff6 100644
        // Blur unfocuses this node and nothing restores it, so the keyboard stayed
        // dead until a click. Focus only while the window is really active, or a
        // background window would grab system keys. onFocusChange does enterOrLeave.
-@@ -874,7 +1050,7 @@ class _RemotePageState extends State<RemotePage>
+@@ -874,7 +1061,7 @@ class _RemotePageState extends State<RemotePage>
            !_rawKeyFocusNode.hasFocus) {
          _rawKeyFocusNode.requestFocus();
        }
@@ -2455,12 +2542,12 @@ index 15a6ce6..f61bff6 100644
        if (!_rawKeyFocusNode.hasFocus) {
          _rawKeyFocusNode.requestFocus();
        }
-@@ -949,6 +1125,8 @@ class _RemotePageState extends State<RemotePage>
+@@ -949,6 +1136,8 @@ class _RemotePageState extends State<RemotePage>
            stateGlobal.getInputSource(force: true);
            _syncMacOSKeyboardGrab(
                reassert: !isInputSourceFlutter, allowInactiveLifecycle: true);
 +        } else if (_nswLeaseManaged) {
-+          if (_nswLeaseEligible) _nswFocusDesktop();
++          if (_nswLeaseEligible) _nswFocusDesktop(explicit: true);
          } else if (!_rawKeyFocusNode.hasFocus) {
            _rawKeyFocusNode.requestFocus();
          }
@@ -3165,13 +3252,14 @@ index 4e8179e..4ebc1c1 100644
            ],
          );
 diff --git a/flutter/lib/models/input_model.dart b/flutter/lib/models/input_model.dart
-index ace3945..3096613 100644
+index ace3945..4375a84 100644
 --- a/flutter/lib/models/input_model.dart
 +++ b/flutter/lib/models/input_model.dart
-@@ -849,7 +849,55 @@ class InputModel {
+@@ -849,7 +849,60 @@ class InputModel {
      return KeyEventResult.handled;
    }
  
+-  KeyEventResult handleKeyEvent(KeyEvent e) {
 +  final Map<PhysicalKeyboardKey, KeyEvent> _nswFallbackHeld = {};
 +  bool get _nswNativeFallback => !isWeb && isWindows &&
 +      Platform.environment.containsKey('NSW_RETURN_HWND') &&
@@ -3194,7 +3282,8 @@ index ace3945..3096613 100644
 +    _nswFallbackHeld.clear();
 +  }
 +
-   KeyEventResult handleKeyEvent(KeyEvent e) {
++  KeyEventResult handleKeyEvent(KeyEvent e,
++      {bool? managedDesktopKeyboardEligible}) {
 +    if (_nswNativeFallback) {
 +      // Native capture normally swallows downs but passes ups back to Windows.
 +      // Forward only the ups whose downs actually reached this fallback.
@@ -3203,9 +3292,10 @@ index ace3945..3096613 100644
 +        if (held != null) _nswSendFallback(e, false);
 +        return KeyEventResult.handled;
 +      }
-+      if (!_pointerInsideImage || !keyboardPerm || isViewOnly || isViewCamera ||
++      if (managedDesktopKeyboardEligible != true ||
++          !keyboardPerm || isViewOnly || isViewCamera ||
 +          parent.target!.dialogManager.hasNswDialogs || e.synthesized) {
-+        return KeyEventResult.handled;
++        return KeyEventResult.ignored;
 +      }
 +      // Ctrl+Alt+G belongs to the local return shortcut, not the peer.
 +      final hw = HardwareKeyboard.instance;
@@ -3221,10 +3311,13 @@ index ace3945..3096613 100644
 +      }
 +      return KeyEventResult.handled;
 +    }
++    if (managedDesktopKeyboardEligible == false && e is! KeyUpEvent) {
++      return KeyEventResult.ignored;
++    }
      if (_localFlutterShortcuts.tryDispatch(e)) return KeyEventResult.handled;
      if (isViewOnly) {
        if (isWeb && !isInputSourceFlutter) return KeyEventResult.ignored;
-@@ -1508,6 +1556,7 @@ class InputModel {
+@@ -1508,6 +1561,7 @@ class InputModel {
    }
  
    void enterOrLeave(bool enter) {
@@ -3328,6 +3421,89 @@ index 0000000..a7af266
 +    model.keyboardGrabbed = true;
 +    model.clear();
 +    expect(model.keyboardGrabbed, isFalse);
++  });
++}
+diff --git a/flutter/test/managed_keyboard_lease_test.dart b/flutter/test/managed_keyboard_lease_test.dart
+new file mode 100755
+index 0000000..21e1e87
+--- /dev/null
++++ b/flutter/test/managed_keyboard_lease_test.dart
+@@ -0,0 +1,77 @@
++import 'package:flutter_hbb/common/widgets/managed_keyboard_lease.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++void main() {
++  test('native remains renewed beyond two minutes without mouse movement', () {
++    final lease = ManagedKeyboardLease();
++    for (var millis = 0; millis <= 300000; millis += 350) {
++      expect(
++        lease.reconcile(
++          eligible: true,
++          desktopHasFocus: true,
++          nativeSource: true,
++        ),
++        millis == 0
++            ? ManagedKeyboardAction.activate
++            : ManagedKeyboardAction.renewNative,
++        reason: 'assumed monotonic renewal tick at $millis ms',
++      );
++    }
++  });
++
++  test('local focus briefly owns input, then desktop resumes without reconnect',
++      () {
++    final lease = ManagedKeyboardLease();
++    ManagedKeyboardAction tick(bool focus) => lease.reconcile(
++          eligible: true,
++          desktopHasFocus: focus,
++          nativeSource: true,
++        );
++    expect(tick(true), ManagedKeyboardAction.activate);
++    expect(tick(false), ManagedKeyboardAction.release);
++    expect(tick(false), ManagedKeyboardAction.idle);
++    expect(tick(true), ManagedKeyboardAction.activate);
++    expect(tick(true), ManagedKeyboardAction.renewNative);
++  });
++
++  test('refocus never overrides a missing permission or local pause', () {
++    final lease = ManagedKeyboardLease();
++    ManagedKeyboardAction tick(bool allowed, bool focus) => lease.reconcile(
++          eligible: allowed,
++          desktopHasFocus: focus,
++          nativeSource: true,
++        );
++    expect(tick(true, true), ManagedKeyboardAction.activate);
++    expect(tick(false, true), ManagedKeyboardAction.release);
++    expect(tick(false, false), ManagedKeyboardAction.idle);
++    expect(tick(false, true), ManagedKeyboardAction.idle);
++    expect(tick(true, false), ManagedKeyboardAction.idle);
++    expect(tick(true, true), ManagedKeyboardAction.activate);
++  });
++
++  test('a source switch rebinds once without repeated logical leave', () {
++    final lease = ManagedKeyboardLease();
++    ManagedKeyboardAction tick(bool native) => lease.reconcile(
++          eligible: true,
++          desktopHasFocus: true,
++          nativeSource: native,
++        );
++    expect(tick(true), ManagedKeyboardAction.activate);
++    expect(tick(false), ManagedKeyboardAction.rebind);
++    expect(tick(false), ManagedKeyboardAction.idle);
++    expect(tick(true), ManagedKeyboardAction.rebind);
++    expect(tick(true), ManagedKeyboardAction.renewNative);
++  });
++
++  test('explicit release discards stale lease state', () {
++    final lease = ManagedKeyboardLease();
++    lease.reconcile(eligible: true, desktopHasFocus: true, nativeSource: true);
++    expect(lease.release(), ManagedKeyboardAction.release);
++    expect(lease.release(), ManagedKeyboardAction.idle);
++    expect(
++      lease.reconcile(
++          eligible: true, desktopHasFocus: true, nativeSource: true),
++      ManagedKeyboardAction.activate,
++    );
 +  });
 +}
 diff --git a/flutter/test/navaja_session_bar_test.dart b/flutter/test/navaja_session_bar_test.dart
