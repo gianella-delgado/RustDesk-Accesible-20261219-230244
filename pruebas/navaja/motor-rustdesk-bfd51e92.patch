@@ -5200,10 +5200,10 @@ index 0000000..e146978
 +    unittest.main()
 diff --git a/tests/test_navaja_release_order.py b/tests/test_navaja_release_order.py
 new file mode 100644
-index 0000000..18fcaae
+index 0000000..d9818c1
 --- /dev/null
 +++ b/tests/test_navaja_release_order.py
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,105 @@
 +"""Exercise the real upstream input-loop body with in-memory inputs and no OS injection."""
 +import os
 +import pathlib
@@ -5220,13 +5220,25 @@ index 0000000..18fcaae
 +
 +static CALLS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 +static CLICK_TIME: AtomicU64 = AtomicU64::new(0);
++mod enigo { pub const ENIGO_INPUT_EXTRA_VALUE: usize = 23; }
++mod rdev {
++    pub fn set_mouse_extra_info(tag: usize) {
++        assert_eq!(tag, super::enigo::ENIGO_INPUT_EXTRA_VALUE);
++        super::add("tag-mouse");
++    }
++    pub fn set_keyboard_extra_info(tag: usize) {
++        assert_eq!(tag, super::enigo::ENIGO_INPUT_EXTRA_VALUE);
++        super::add("tag-keyboard");
++    }
++}
++fn reset_input_ondisconn() { add("reset-mac"); }
 +fn get_time() -> u64 { 0 }
 +fn add(event: &'static str) { CALLS.lock().unwrap().push(event); }
 +fn release_pressed_keys() { add("release"); }
 +fn handle_key(event: &Key) { add(if event.down { "down" } else { "up" }); }
 +fn handle_mouse(_: &(), _:usize, _:(), _:(), _:bool, _:bool) { add("mouse"); }
 +fn handle_pointer(_: &(), _:usize) { add("pointer"); }
-+fn clear_remapped_keycode() {}
++fn clear_remapped_keycode() { add("clear-linux"); }
 +mod platform {pub fn block_input(_: bool) -> (bool, String) { panic!("unexpected local block"); }}
 +mod back_notification { pub enum BlockInputState { BlkOnFailed, BlkOffFailed } }
 +mod log { macro_rules! debug {($($arg:tt)*) => {{}}} pub(crate) use debug; }
@@ -5247,7 +5259,15 @@ index 0000000..18fcaae
 +    drop(tx);
 +    let (report, _) = std_mpsc::channel();
 +    Connection::handle_input(rx, report);
-+    CALLS.lock().unwrap().clone()
++    #[allow(unused_mut)]
++    let mut events = CALLS.lock().unwrap().clone();
++    #[cfg(any(test_os_windows, test_os_macos))]
++    assert_eq!(events.drain(..2).collect::<Vec<_>>(), vec!["tag-mouse", "tag-keyboard"]);
++    #[cfg(test_os_macos)]
++    assert_eq!(events.remove(0), "reset-mac");
++    #[cfg(test_os_linux)]
++    assert_eq!(events.pop(), Some("clear-linux"));
++    events
 +}
 +fn main() {
 +    assert_eq!(run(vec![]), Vec::<&str>::new());
@@ -5267,13 +5287,19 @@ index 0000000..18fcaae
 +        end = source.index('\n    async fn post_seq_loop(', start)
 +        # Keep parameter/loop body the same; the standalone stub supplies UI Sender's payload.
 +        loop = source[start:end].replace('tx: Sender)', 'tx: Sender<()>)', 1)
++        # Select the original OS-specific branches in three in-memory fixtures on every host.
++        # No rdev, enigo, system hooks, networking, or OS input are linked or invoked.
++        for os_case in ('windows', 'macos', 'linux'):
++            loop = loop.replace(f'target_os = "{os_case}"', f'test_os_{os_case}')
 +        with tempfile.TemporaryDirectory() as tmp:
 +            path = pathlib.Path(tmp)
 +            test_src = path / 'release_test.rs'
-+            exe = path / ('release_test.exe' if os.name == 'nt' else 'release_test')
 +            test_src.write_text(STUBS + loop + MAIN, encoding='utf-8')
-+            subprocess.run(['rustc', '--edition=2021', str(test_src), '-o', str(exe)], check=True)
-+            subprocess.run([str(exe)], check=True)
++            for os_case in ('windows', 'macos', 'linux'):
++                with self.subTest(os_case=os_case):
++                    exe = path / f'release_test_{os_case}{".exe" if os.name == "nt" else ""}'
++                    subprocess.run(['rustc', '--edition=2021', '--cfg', f'test_os_{os_case}', str(test_src), '-o', str(exe)], check=True)
++                    subprocess.run([str(exe)], check=True)
 +
 +    def test_portable_receive_path_keeps_upstream_forwarding(self):
 +        service = (ROOT / 'src/server/portable_service.rs').read_text(encoding='utf-8')
