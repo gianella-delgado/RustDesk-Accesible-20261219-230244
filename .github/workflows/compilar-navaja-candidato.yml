@@ -10,7 +10,8 @@ env:
   RUST_VERSION: '1.75'
   LLVM_VERSION: 15.0.6
   FLUTTER_VERSION: 3.24.5
-  FLUTTER_WINDOWS_ARM_VERSION: 3.44.9
+  FLUTTER_BRIDGE_VERSION: 3.22.3
+  FLUTTER_SUPPRESS_ANALYTICS: "true"
   VCPKG_COMMIT_ID: 9e593bb18ea69cc5095e012465dcd675a822ed0d
   VCPKG_CMAKE_VERSION: 4.3.0
   VERSION: 1.5.5
@@ -51,7 +52,7 @@ jobs:
         test "$(git -C _navaja_candidate rev-parse HEAD)" = "$GITHUB_SHA"
         patch_file="$RUNNER_TEMP/motor-navaja.patch"
         git -C _navaja_candidate show 'HEAD:pruebas/navaja/motor-rustdesk-bfd51e92.patch' > "$patch_file"
-        printf '%s  %s\n' '4a52bfa07cd7263959e1badd2faa98fee548cd32427d60324f80a0fd8a6e7066' "$patch_file" | sha256sum -c -
+        printf '%s  %s\n' '066b3321aa4afe7fcdedc9dbd9b67574a8cf1f65c01a127a0c606cd72b7eedbf' "$patch_file" | sha256sum -c -
         git apply --check "$RUNNER_TEMP/motor-navaja.patch"
         git apply "$RUNNER_TEMP/motor-navaja.patch"
         git diff --check
@@ -65,6 +66,45 @@ jobs:
         toolchain: ${{ env.SCITER_RUST_VERSION }}
         targets: ${{ matrix.job.target }}
         components: rustfmt
+    - name: Prepare and verify both Windows x64 Flutter SDKs without external unpackers
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $archives = @{
+          '3.22.3' = 'fd7e3e4f4484a8608866bdb12d82051d34f525f80710e87ecae84f5104fc264d'
+          '3.24.5' = 'b8a7485acd3c6fb23a76b7ac09f89e8d93d62fbff7147c6f5f8c5686d949eeac'
+        }
+        foreach ($v in @($env:FLUTTER_BRIDGE_VERSION, $env:FLUTTER_VERSION)) {
+          $expected = $archives[$v]
+          if (-not $expected) { throw "No pinned Windows x64 Flutter archive for $v" }
+          $archive = "flutter_windows_$v-stable.zip"
+          $zip = Join-Path $env:RUNNER_TEMP $archive
+          $target = Join-Path $env:RUNNER_TEMP "flutter-$v"
+          Invoke-WebRequest -Uri "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/$archive" -OutFile $zip -MaximumRetryCount 3 -RetryIntervalSec 4
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) { throw "Flutter $v archive SHA-256 mismatch" }
+          Expand-Archive -LiteralPath $zip -DestinationPath $target
+          Remove-Item -LiteralPath $zip
+          $sdk = Join-Path $target 'flutter'
+          $flutter = Join-Path $sdk 'bin/flutter.bat'
+          if (-not (Test-Path -LiteralPath $flutter -PathType Leaf)) { throw "Flutter $v archive did not contain flutter.bat" }
+          $env:FLUTTER_ROOT = $sdk
+          $reported = & $flutter --version
+          if ($LASTEXITCODE -ne 0) { throw "Flutter $v executable failed" }
+          if (($reported -join "`n") -notmatch ('(?m)^Flutter\s+' + [regex]::Escape($v) + '(?:\s|$)')) { throw "Wrong Flutter SDK: expected $v" }
+          $reported | Write-Host
+        }
+        $bridge = Join-Path $env:RUNNER_TEMP "flutter-$env:FLUTTER_BRIDGE_VERSION/flutter"
+        Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $bridge 'bin') -Encoding utf8
+        Add-Content -LiteralPath $env:GITHUB_ENV -Value "FLUTTER_ROOT=$bridge" -Encoding utf8
+    - name: Verify commands needed by Bash and Python on Windows
+      shell: bash
+      run: |
+        set -euo pipefail
+        for tool in git sed sha256sum cygpath cargo rustc rustfmt python flutter dart; do
+          command -v "$tool"
+        done
+        python -m pip --version
+        rustfmt --version
     - name: Install pinned vcpkg without Actions cache
       uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
       with:
@@ -91,13 +131,6 @@ jobs:
         fi
         head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
       shell: bash
-    - name: Install flutter
-      uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
-      with:
-        channel: stable
-        flutter-version: 3.22.3
-        cache: false
-        architecture: x64
     - name: Generate Rust and Flutter bridge on this Windows runner
       shell: bash
       env:
@@ -105,6 +138,7 @@ jobs:
         FLUTTER_RUST_BRIDGE_VERSION: 1.80.1
       run: |
         set -euo pipefail
+        flutter --version | grep -m1 -F "Flutter $FLUTTER_BRIDGE_VERSION "
         cargo install cargo-expand --version "$CARGO_EXPAND_VERSION" --locked
         cargo install flutter_rust_bridge_codegen --version "$FLUTTER_RUST_BRIDGE_VERSION" --features uuid --locked
         sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
@@ -114,50 +148,24 @@ jobs:
         cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
         test -s flutter/lib/generated_bridge.dart
         test -s src/bridge_generated.rs
+        test -s src/bridge_generated.io.rs
+        test -s flutter/lib/generated_bridge.freezed.dart
         git restore -- flutter/pubspec.yaml flutter/pubspec.lock
-    - name: Install flutter
-      id: flutter
-      uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
-      with:
-        channel: stable
-        flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_WINDOWS_ARM_VERSION || env.FLUTTER_VERSION }}
-        architecture: x64
-        cache: false
-    - name: Register Flutter SDK explicitly (Windows x64)
-      if: ${{ matrix.job.arch == 'x86_64' }}
+    - name: Register pinned build Flutter SDK
       shell: pwsh
-      env:
-        FLUTTER_ACTION_CACHE: ${{ steps.flutter.outputs.CACHE-PATH }}
       run: |
         $ErrorActionPreference = 'Stop'
-        $cmd = Get-Command flutter.bat -ErrorAction SilentlyContinue | Select-Object -First 1
-        $candidates = @(
-          $env:FLUTTER_ROOT
-          $env:FLUTTER_ACTION_CACHE
-          (Join-Path $env:RUNNER_TOOL_CACHE "flutter/stable-$env:FLUTTER_VERSION-x64")
-          "C:/hostedtoolcache/windows/flutter/stable-$env:FLUTTER_VERSION-x64"
-        )
-        if ($cmd) { $candidates += Split-Path (Split-Path $cmd.Source -Parent) -Parent }
-        $candidates = $candidates | Where-Object { $_ -and $_ -notmatch [regex]::Escape('3.22.3') }
-        $sdk = $candidates | Where-Object { $_ -and (Test-Path (Join-Path $_ 'bin/flutter.bat') -PathType Leaf) } | Select-Object -First 1
-        if (-not $sdk) {
-          $sdk = Join-Path $env:RUNNER_TEMP "rustdesk-flutter-$env:FLUTTER_VERSION"
-          if (Test-Path $sdk) { throw "Unexpected existing SDK directory: $sdk" }
-          git clone --depth 1 --branch $env:FLUTTER_VERSION https://github.com/flutter/flutter.git $sdk
-          if ($LASTEXITCODE -ne 0) { throw 'Flutter SDK checkout failed' }
-        }
-        $sdk = (Resolve-Path $sdk).Path
+        $sdk = Join-Path $env:RUNNER_TEMP "flutter-$env:FLUTTER_VERSION/flutter"
         $bin = Join-Path $sdk 'bin'
         $flutter = Join-Path $bin 'flutter.bat'
+        if (-not (Test-Path -LiteralPath $flutter -PathType Leaf)) { throw 'Build Flutter SDK is missing' }
         $env:FLUTTER_ROOT = $sdk
-        $env:Path = "$bin;$env:Path"
         $version = & $flutter --version
-        if ($LASTEXITCODE -ne 0) { throw 'Flutter executable failed' }
+        if ($LASTEXITCODE -ne 0) { throw 'Build Flutter executable failed' }
+        if (($version -join "`n") -notmatch ('(?m)^Flutter\s+' + [regex]::Escape($env:FLUTTER_VERSION) + '(?:\s|$)')) { throw 'Wrong build Flutter SDK' }
         $version | Write-Host
-        if (($version -join "`n") -notmatch ('(?m)^Flutter\s+' + [regex]::Escape($env:FLUTTER_VERSION) + '(?:\s|$)')) { throw 'Unexpected Flutter SDK version' }
         Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin -Encoding utf8
         Add-Content -LiteralPath $env:GITHUB_ENV -Value "FLUTTER_ROOT=$sdk" -Encoding utf8
-        Write-Host "Registered Flutter SDK: $sdk"
     - name: Replace engine with rustdesk custom flutter engine
       if: ${{ matrix.job.arch == 'x86_64' }}
       shell: pwsh
@@ -200,7 +208,7 @@ jobs:
     - name: Pruebas de accesibilidad de Flutter
       working-directory: flutter
       run: |-
-        flutter test test/offstage_focus_policy_test.dart test/keyboard_grab_status_test.dart test/navaja_session_bar_test.dart
+        flutter test test/offstage_focus_policy_test.dart test/keyboard_grab_status_test.dart test/navaja_session_bar_test.dart test/managed_keyboard_lease_test.dart
     - name: NSW pruebas de caducidad y respaldo de teclado
       shell: bash
       run: |-
@@ -209,7 +217,7 @@ jobs:
       run: |
         # Windows: build RustDesk
         # --hwcodec is shared by all Windows targets; per-target extras (e.g. --vram) come from the matrix
-        python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }}
+        python .\build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }}
         if ($LASTEXITCODE -ne 0) { throw 'The Windows build failed' }
         mv ./flutter/build/windows/${{ matrix.job.flutter-arch }}/runner/Release ./rustdesk
 
@@ -254,12 +262,12 @@ jobs:
       continue-on-error: true
       shell: bash
       run: |
-        runner_res=$(find . -name "Runner.res");
+        runner_res=$(find ./rustdesk ./flutter/build/windows -name "Runner.res" -print -quit);
         if [ "$runner_res" == "" ]; then
           echo "Runner.res: not found";
         else
           echo "Runner.res: $runner_res";
-          cp $runner_res ./libs/portable/Runner.res;
+          cp "$runner_res" ./libs/portable/Runner.res;
           echo "list ./libs/portable/Runner.res";
           ls -l ./libs/portable/Runner.res;
         fi
@@ -276,6 +284,7 @@ jobs:
         try {
           git checkout --detach ecd8d6a139eee76845ea66423fb739af450fda90
           if ($LASTEXITCODE -ne 0) { throw 'Helper pin checkout failed' }
+          if (-not (Get-Command msbuild -ErrorAction SilentlyContinue)) { throw 'MSBuild is not available' }
           msbuild WindowInjection/WindowInjection.vcxproj -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
           if ($LASTEXITCODE -ne 0) { throw 'Helper build failed' }
         } finally { Pop-Location }
@@ -285,8 +294,8 @@ jobs:
       run: |
         sed -i '/dpiAware/d' res/manifest.xml
         pushd ./libs/portable
-        pip3 install -r requirements.txt
-        python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+        python -m pip install -r requirements.txt
+        python ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
         popd
         mkdir -p ./SignOutput
         mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe
@@ -294,7 +303,7 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        FEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }} --print-features)
+        FEATURES=$(python ./build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }} --print-features)
         cargo test --locked --release --lib --features "$FEATURES" keyboard::tests::
         cargo test --locked --release --lib --features "$FEATURES" server::input_service::cursor_shape_tests::
     - name: Verify the local engine without uploading binaries
