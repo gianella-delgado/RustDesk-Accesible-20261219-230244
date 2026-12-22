@@ -1,0 +1,313 @@
+# Motor RustDesk (AGPL-3.0) con parche revisado.
+# Solo compila y prueba en runners estándar; no publica artefactos ni releases.
+name: Prueba de compilación del motor Navaja Windows x64 (sin publicar binarios)
+'on':
+  workflow_dispatch: {}
+permissions:
+  contents: read
+env:
+  SCITER_RUST_VERSION: '1.75'
+  RUST_VERSION: '1.75'
+  LLVM_VERSION: 15.0.6
+  FLUTTER_VERSION: 3.24.5
+  FLUTTER_WINDOWS_ARM_VERSION: 3.44.9
+  VCPKG_COMMIT_ID: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+  VCPKG_CMAKE_VERSION: 4.3.0
+  VERSION: 1.5.5
+  VCPKG_BINARY_SOURCES: clear
+jobs:
+  windows:
+    name: ${{ matrix.job.target }}
+    runs-on: ${{ matrix.job.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+        - target: x86_64-pc-windows-msvc
+          os: windows-2022
+          arch: x86_64
+          flutter-arch: x64
+          vcpkg-triplet: x64-windows-static
+          build-args: --vram
+    steps:
+    - name: Checkout source code
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+        submodules: recursive
+        repository: rustdesk/rustdesk
+        ref: bfd51e9259dd838eb6e5e90d7b31de825c477581
+    - name: Obtener parche de prueba de la misma revisión del flujo
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+        path: _navaja_candidate
+        ref: ${{ github.sha }}
+    - name: Verificar pin y aplicar parche de Navaja
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = 'bfd51e9259dd838eb6e5e90d7b31de825c477581'
+        test "$(git -C _navaja_candidate rev-parse HEAD)" = "$GITHUB_SHA"
+        patch_file="$RUNNER_TEMP/motor-navaja.patch"
+        git -C _navaja_candidate show 'HEAD:pruebas/navaja/motor-rustdesk-bfd51e92.patch' > "$patch_file"
+        printf '%s  %s\n' '4a52bfa07cd7263959e1badd2faa98fee548cd32427d60324f80a0fd8a6e7066' "$patch_file" | sha256sum -c -
+        git apply --check "$RUNNER_TEMP/motor-navaja.patch"
+        git apply "$RUNNER_TEMP/motor-navaja.patch"
+        git diff --check
+    - name: Install LLVM and Clang
+      uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
+      with:
+        version: ${{ env.LLVM_VERSION }}
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+      with:
+        toolchain: ${{ env.SCITER_RUST_VERSION }}
+        targets: ${{ matrix.job.target }}
+        components: rustfmt
+    - name: Install pinned vcpkg without Actions cache
+      uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+      with:
+        vcpkgDirectory: C:\vcpkg
+        vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+        doNotCache: true
+    - name: Install vcpkg dependencies
+      env:
+        VCPKG_BINARY_SOURCES: clear
+        VCPKG_DEFAULT_HOST_TRIPLET: ${{ matrix.job.vcpkg-triplet }}
+      run: |
+        if ! $VCPKG_ROOT/vcpkg \
+          install \
+          --triplet ${{ matrix.job.vcpkg-triplet }} \
+          --x-install-root="$VCPKG_ROOT/installed"; then
+          find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+            echo "$_1:"
+            echo "======"
+            cat "$_1"
+            echo "======"
+            echo ""
+          done
+          exit 1
+        fi
+        head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
+      shell: bash
+    - name: Install flutter
+      uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+      with:
+        channel: stable
+        flutter-version: 3.22.3
+        cache: false
+        architecture: x64
+    - name: Generate Rust and Flutter bridge on this Windows runner
+      shell: bash
+      env:
+        CARGO_EXPAND_VERSION: 1.0.95
+        FLUTTER_RUST_BRIDGE_VERSION: 1.80.1
+      run: |
+        set -euo pipefail
+        cargo install cargo-expand --version "$CARGO_EXPAND_VERSION" --locked
+        cargo install flutter_rust_bridge_codegen --version "$FLUTTER_RUST_BRIDGE_VERSION" --features uuid --locked
+        sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+        git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+        (cd flutter && flutter pub get --enforce-lockfile)
+        flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
+        cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+        test -s flutter/lib/generated_bridge.dart
+        test -s src/bridge_generated.rs
+        git restore -- flutter/pubspec.yaml flutter/pubspec.lock
+    - name: Install flutter
+      id: flutter
+      uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
+      with:
+        channel: stable
+        flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_WINDOWS_ARM_VERSION || env.FLUTTER_VERSION }}
+        architecture: x64
+        cache: false
+    - name: Register Flutter SDK explicitly (Windows x64)
+      if: ${{ matrix.job.arch == 'x86_64' }}
+      shell: pwsh
+      env:
+        FLUTTER_ACTION_CACHE: ${{ steps.flutter.outputs.CACHE-PATH }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $cmd = Get-Command flutter.bat -ErrorAction SilentlyContinue | Select-Object -First 1
+        $candidates = @(
+          $env:FLUTTER_ROOT
+          $env:FLUTTER_ACTION_CACHE
+          (Join-Path $env:RUNNER_TOOL_CACHE "flutter/stable-$env:FLUTTER_VERSION-x64")
+          "C:/hostedtoolcache/windows/flutter/stable-$env:FLUTTER_VERSION-x64"
+        )
+        if ($cmd) { $candidates += Split-Path (Split-Path $cmd.Source -Parent) -Parent }
+        $candidates = $candidates | Where-Object { $_ -and $_ -notmatch [regex]::Escape('3.22.3') }
+        $sdk = $candidates | Where-Object { $_ -and (Test-Path (Join-Path $_ 'bin/flutter.bat') -PathType Leaf) } | Select-Object -First 1
+        if (-not $sdk) {
+          $sdk = Join-Path $env:RUNNER_TEMP "rustdesk-flutter-$env:FLUTTER_VERSION"
+          if (Test-Path $sdk) { throw "Unexpected existing SDK directory: $sdk" }
+          git clone --depth 1 --branch $env:FLUTTER_VERSION https://github.com/flutter/flutter.git $sdk
+          if ($LASTEXITCODE -ne 0) { throw 'Flutter SDK checkout failed' }
+        }
+        $sdk = (Resolve-Path $sdk).Path
+        $bin = Join-Path $sdk 'bin'
+        $flutter = Join-Path $bin 'flutter.bat'
+        $env:FLUTTER_ROOT = $sdk
+        $env:Path = "$bin;$env:Path"
+        $version = & $flutter --version
+        if ($LASTEXITCODE -ne 0) { throw 'Flutter executable failed' }
+        $version | Write-Host
+        if (($version -join "`n") -notmatch ('(?m)^Flutter\s+' + [regex]::Escape($env:FLUTTER_VERSION) + '(?:\s|$)')) { throw 'Unexpected Flutter SDK version' }
+        Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin -Encoding utf8
+        Add-Content -LiteralPath $env:GITHUB_ENV -Value "FLUTTER_ROOT=$sdk" -Encoding utf8
+        Write-Host "Registered Flutter SDK: $sdk"
+    - name: Replace engine with rustdesk custom flutter engine
+      if: ${{ matrix.job.arch == 'x86_64' }}
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $flutter = Join-Path $env:FLUTTER_ROOT 'bin/flutter.bat'
+        if (-not (Test-Path $flutter -PathType Leaf)) { throw 'Flutter SDK is not available' }
+        & $flutter doctor -v
+        if ($LASTEXITCODE -ne 0) { throw 'Flutter doctor failed' }
+        & $flutter precache --windows
+        if ($LASTEXITCODE -ne 0) { throw 'Flutter precache failed' }
+        Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+        # Preserve existing custom engine integrity check.
+        if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
+        Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+        $engine = Join-Path $env:FLUTTER_ROOT 'bin/cache/artifacts/engine/windows-x64-release'
+        if (-not (Test-Path $engine -PathType Container)) { throw 'Flutter Windows engine directory not found' }
+        Move-Item -Force windows-x64-release/* $engine
+    - name: Patch flutter
+      if: ${{ matrix.job.arch == 'x86_64' }}
+      shell: bash
+      run: |
+        sdk="$(cygpath -u "$FLUTTER_ROOT")"
+        patch="$(realpath .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff)"
+        if [[ "$FLUTTER_VERSION" == "3.24.5" ]]; then
+          git -C "$sdk" apply "$patch"
+        fi
+    - name: Get Flutter packages (lockfile enforced)
+      working-directory: flutter
+      run: |-
+        flutter pub get --enforce-lockfile
+    - name: Prueba de retorno de teclado
+      shell: bash
+      run: |-
+        python -m unittest discover -s tests -p test_keyboard_grab.py -v
+    - name: Pruebas de cierre ordenado y liberación
+      shell: bash
+      run: |-
+        python -m unittest discover -s tests -p test_navaja_release_order.py -v
+    - name: Pruebas de accesibilidad de Flutter
+      working-directory: flutter
+      run: |-
+        flutter test test/offstage_focus_policy_test.dart test/keyboard_grab_status_test.dart test/navaja_session_bar_test.dart
+    - name: NSW pruebas de caducidad y respaldo de teclado
+      shell: bash
+      run: |-
+        python -m unittest discover -s tests -p test_nsw_input_lease.py -v
+    - name: Build rustdesk
+      run: |
+        # Windows: build RustDesk
+        # --hwcodec is shared by all Windows targets; per-target extras (e.g. --vram) come from the matrix
+        python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }}
+        if ($LASTEXITCODE -ne 0) { throw 'The Windows build failed' }
+        mv ./flutter/build/windows/${{ matrix.job.flutter-arch }}/runner/Release ./rustdesk
+
+        # Download usbmmidd_v2.zip and extract it to ./rustdesk
+        Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
+        if ((Get-FileHash usbmmidd_v2.zip -Algorithm SHA256).Hash -ne '629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51') { throw 'usbmmidd_v2.zip: SHA-256 mismatch' }
+        Expand-Archive usbmmidd_v2.zip -DestinationPath .
+        Remove-Item -Path usbmmidd_v2\Win32 -Recurse
+        Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat"
+        mv -Force .\usbmmidd_v2 ./rustdesk
+
+        # Download printer driver files and extract them to ./rustdesk
+        try {
+          Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/rustdesk_printer_driver_v4-1.4.zip -OutFile rustdesk_printer_driver_v4-1.4.zip
+          Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/printer_driver_adapter.zip -OutFile printer_driver_adapter.zip
+
+          # Check and move the files. The hashes live here, not in a sha256sums file from the
+          # same release, so replacing the release assets cannot also replace what they are checked against.
+          $checksum_driver = 'c4cf4d3b48c4d9079b243edc43bb1db03b076282bc259c9f49883e9db20fa8b5'
+          $downloadsum_driver = Get-FileHash -Path rustdesk_printer_driver_v4-1.4.zip -Algorithm SHA256
+          $checksum_adapter = 'e90e5d52c8807b4c6293c78a52479338715e0bf396b1b34802777b8c452e6781'
+          $downloadsum_adapter = Get-FileHash -Path printer_driver_adapter.zip -Algorithm SHA256
+          if ($checksum_driver -eq $downloadsum_driver.Hash -and $checksum_adapter -eq $downloadsum_adapter.Hash) {
+              Write-Output "rustdesk_printer_driver_v4-1.4, checksums match, extract the file."
+              Expand-Archive rustdesk_printer_driver_v4-1.4.zip -DestinationPath .
+              mkdir ./rustdesk/drivers
+              mv -Force .\rustdesk_printer_driver_v4-1.4 ./rustdesk/drivers/RustDeskPrinterDriver
+              Expand-Archive printer_driver_adapter.zip -DestinationPath .
+              mv -Force .\printer_driver_adapter.dll ./rustdesk
+          } elseif ($checksum_driver -ne $downloadsum_driver.Hash) {
+              # `exit`, not `throw` or Write-Error: the catch below would swallow those and build without the driver.
+              Write-Output "::error::rustdesk_printer_driver_v4-1.4.zip: SHA-256 mismatch"
+              exit 1
+          } else {
+              Write-Output "::error::printer_driver_adapter.zip: SHA-256 mismatch"
+              exit 1
+          }
+        } catch {
+            Write-Host "Ingore the printer driver error."
+        }
+    - name: find Runner.res
+      continue-on-error: true
+      shell: bash
+      run: |
+        runner_res=$(find . -name "Runner.res");
+        if [ "$runner_res" == "" ]; then
+          echo "Runner.res: not found";
+        else
+          echo "Runner.res: $runner_res";
+          cp $runner_res ./libs/portable/Runner.res;
+          echo "list ./libs/portable/Runner.res";
+          ls -l ./libs/portable/Runner.res;
+        fi
+    - name: Add MSBuild to PATH
+      uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce
+    - name: Build upstream portable-window helper on this runner
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $source = Join-Path $env:RUNNER_TEMP 'RustDeskTempTopMostWindow'
+        git clone --no-checkout https://github.com/rustdesk-org/RustDeskTempTopMostWindow $source
+        if ($LASTEXITCODE -ne 0) { throw 'Helper checkout failed' }
+        Push-Location $source
+        try {
+          git checkout --detach ecd8d6a139eee76845ea66423fb739af450fda90
+          if ($LASTEXITCODE -ne 0) { throw 'Helper pin checkout failed' }
+          msbuild WindowInjection/WindowInjection.vcxproj -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          if ($LASTEXITCODE -ne 0) { throw 'Helper build failed' }
+        } finally { Pop-Location }
+        Copy-Item (Join-Path $source 'WindowInjection/x64/Release/WindowInjection.dll') ./rustdesk/
+    - name: Build self-extracted executable
+      shell: bash
+      run: |
+        sed -i '/dpiAware/d' res/manifest.xml
+        pushd ./libs/portable
+        pip3 install -r requirements.txt
+        python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+        popd
+        mkdir -p ./SignOutput
+        mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe
+    - name: Run local Rust keyboard and input unit tests
+      shell: bash
+      run: |
+        set -euo pipefail
+        FEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }} --print-features)
+        cargo test --locked --release --lib --features "$FEATURES" keyboard::tests::
+        cargo test --locked --release --lib --features "$FEATURES" server::input_service::cursor_shape_tests::
+    - name: Verify the local engine without uploading binaries
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $exe = Get-Item ./SignOutput/rustdesk-1.5.5-x86_64.exe
+        if ($exe.Length -le 0) { throw 'Empty test binary' }
+        $stream = [IO.File]::OpenRead($exe.FullName)
+        try {
+          if ($stream.ReadByte() -ne 77 -or $stream.ReadByte() -ne 90) { throw 'Not a Windows PE executable' }
+        } finally { $stream.Dispose() }
+        Write-Host "Motor local Windows: $($exe.Length) bytes."
+        Write-Host "SHA-256: $((Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"
+        Write-Host 'No downloadable artifact or release was created.'
+    timeout-minutes: 330
