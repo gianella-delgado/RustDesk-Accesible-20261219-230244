@@ -31,6 +31,69 @@ jobs:
           vcpkg-triplet: x64-windows-static
           build-args: --vram
     steps:
+    - name: Probar verificación y copia antes de compilar
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $temp = Join-Path $env:RUNNER_TEMP ('navaja-preflight-' + [Guid]::NewGuid().ToString('N'))
+        [void](New-Item -Path $temp -ItemType Directory)
+        $guard = Join-Path $env:RUNNER_TEMP 'navaja-verify-artifact.ps1'
+        @'
+        param([string]$SourcePath = './SignOutput/rustdesk-1.5.5-x86_64.exe', [string]$OutputPath = $env:GITHUB_OUTPUT)
+        $ErrorActionPreference = 'Stop'
+        $source = Get-Item -LiteralPath $SourcePath -Force
+        if ($source -isnot [IO.FileInfo] -or ($source.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+          throw 'Engine output is not an ordinary file'
+        }
+        if ($source.Length -le 0 -or $source.Length -gt 64MB) {
+          throw "Unexpected engine size: $($source.Length) bytes"
+        }
+        $stage = Join-Path $env:RUNNER_TEMP ('navaja-artifact-' + [Guid]::NewGuid().ToString('N'))
+        [void](New-Item -Path $stage -ItemType Directory -ErrorAction Stop)
+        $stagePath = Join-Path $stage 'rustdesk-1.5.5-x86_64.exe'
+        Copy-Item -LiteralPath $source.FullName -Destination $stagePath -ErrorAction Stop
+        $exe = Get-Item -LiteralPath $stagePath -Force
+        if ($exe -isnot [IO.FileInfo] -or ($exe.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $exe.Length -ne $source.Length) {
+          throw 'Staged copy does not match the engine output'
+        }
+        $stream = [IO.File]::OpenRead($exe.FullName)
+        try {
+          $reader = [IO.BinaryReader]::new($stream)
+          if ($stream.Length -lt 512 -or $reader.ReadUInt16() -ne 0x5A4D) { throw 'Not a Windows executable' }
+          $stream.Position = 0x3C
+          $header = $reader.ReadUInt32()
+          if ($header + 26 -gt $stream.Length) { throw 'Incomplete Windows PE header' }
+          $stream.Position = $header
+          if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) { throw 'Not a Windows x64 PE executable' }
+          $stream.Position = $header + 24
+          if ($reader.ReadUInt16() -ne 0x20B) { throw 'Not a Windows PE32+ executable' }
+        } finally { $stream.Dispose() }
+        $sha = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($sha -ne (Get-FileHash -LiteralPath $source.FullName -Algorithm SHA256).Hash.ToLowerInvariant()) { throw 'Staged copy checksum mismatch' }
+        Write-Host "Motor local Windows: $($exe.Length) bytes."
+        Write-Host "SHA-256: $sha"
+        "path=$($exe.FullName)" >> $OutputPath
+        '@ | Set-Content -LiteralPath $guard -Encoding utf8
+        $runnerFixture = Join-Path $temp 'runtime-fixture.exe'
+        $hardlink = Join-Path $temp 'same-fixture.exe'
+        Copy-Item -LiteralPath ([Environment]::ProcessPath) -Destination $runnerFixture
+        [void](New-Item -ItemType HardLink -Path $hardlink -Target $runnerFixture)
+        $result = Join-Path $temp 'copy-result.txt'
+        & $guard -SourcePath $hardlink -OutputPath $result
+        $resultLine = (Get-Content -LiteralPath $result -Raw).Trim()
+        if ($resultLine -notmatch '^path=(.+)$') { throw 'Missing verification output' }
+        $copy = Get-Item -LiteralPath $Matches[1]
+        if ($copy.FullName -eq $hardlink) { throw 'The verified copy was not staged separately' }
+        Remove-Item -LiteralPath $copy.Directory.FullName -Recurse -Force
+        $bad = Join-Path $temp 'invalid-fixture.exe'
+        [IO.File]::WriteAllBytes($bad, [byte[]]::new(1024))
+        $rejected = $false
+        try { & $guard -SourcePath $bad -OutputPath $result } catch {
+          if ($_.Exception.Message -ne 'Not a Windows executable') { throw }
+          $rejected = $true
+        }
+        if (-not $rejected) { throw 'Verification accepted an invalid executable' }
+        Remove-Item -LiteralPath $temp -Recurse -Force
     - name: Checkout source code
       uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
       with:
@@ -307,22 +370,16 @@ jobs:
         cargo test --locked --release --lib --features "$FEATURES" keyboard::tests::
         cargo test --locked --release --lib --features "$FEATURES" server::input_service::cursor_shape_tests::
     - name: Verificar el motor de prueba antes de conservarlo
+      id: artifact_file
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
-        $exe = Get-Item ./SignOutput/rustdesk-1.5.5-x86_64.exe
-        if ($exe.Length -le 0 -or $exe.Length -gt 64MB -or $exe.LinkType) { throw 'Invalid test engine file or size' }
-        $stream = [IO.File]::OpenRead($exe.FullName)
-        try {
-          if ($stream.ReadByte() -ne 77 -or $stream.ReadByte() -ne 90) { throw 'Not a Windows PE executable' }
-        } finally { $stream.Dispose() }
-        Write-Host "Motor local Windows: $($exe.Length) bytes."
-        Write-Host "SHA-256: $((Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"
+        & (Join-Path $env:RUNNER_TEMP 'navaja-verify-artifact.ps1')
     - name: Conservar solo el motor Windows de prueba
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: motor-navaja-windows-x64-SOLO-PRUEBAS
-        path: SignOutput/rustdesk-1.5.5-x86_64.exe
+        path: ${{ steps.artifact_file.outputs.path }}
         if-no-files-found: error
         retention-days: 1
         compression-level: 0
